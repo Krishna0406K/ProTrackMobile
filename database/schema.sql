@@ -74,6 +74,8 @@ CREATE TABLE tasks (
     ),
     priority VARCHAR(10) DEFAULT 'medium' CHECK (priority IN ('low', 'medium', 'high')),
     due_date TIMESTAMP,
+    start_time TIME, -- Task time window start (e.g., 12:00)
+    end_time TIME, -- Task time window end (e.g., 16:00)
     started_at TIMESTAMP,
     completed_at TIMESTAMP,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -102,7 +104,9 @@ CREATE TABLE task_proofs (
     submitted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     verified_by INTEGER REFERENCES users(user_id) ON DELETE SET NULL,
     verified_at TIMESTAMP,
-    verification_notes TEXT
+    verification_notes TEXT,
+    credit_score INTEGER, -- Credit points earned for task completion
+    credit_breakdown JSONB -- Detailed breakdown of credit calculation
 );
 
 -- Indexes for proof verification queries

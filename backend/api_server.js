@@ -136,6 +136,113 @@ const calculateDistance = async (point1Lat, point1Lng, point2Lat, point2Lng) => 
 };
 
 // ============================================================================
+// CREDIT SCORE / POINTS SYSTEM (Rule-Based Algorithm)
+// ============================================================================
+
+// Configuration Constants - Easy to tweak the "vibe"
+const CREDIT_SYSTEM = {
+  BASE_POINTS: 10,              // Points just for finishing
+  BONUS_PER_MINUTE: 0.5,        // Points for every minute saved
+  PENALTY_PER_MINUTE: 0.2,      // Points deducted for every minute late (optional)
+  DIFFICULTY_MULTIPLIERS: {
+    'low': 1.0,                 // Easy tasks
+    'medium': 1.5,              // Medium tasks
+    'high': 2.5                 // Hard tasks
+  },
+  APPLY_LATE_PENALTY: false     // Set to true to penalize late submissions
+};
+
+/**
+ * Calculates employee credit score based on task completion
+ * @param {string} difficulty - 'low', 'medium', 'high'
+ * @param {number} allocatedMinutes - Time allocated for task
+ * @param {number} actualMinutes - Time actually taken
+ * @returns {object} Score and breakdown
+ */
+const calculateCreditScore = (difficulty, allocatedMinutes, actualMinutes) => {
+  // 1. Calculate Base Reward (based on difficulty)
+  const multiplier = CREDIT_SYSTEM.DIFFICULTY_MULTIPLIERS[difficulty] || 1.0;
+  const baseReward = CREDIT_SYSTEM.BASE_POINTS * multiplier;
+
+  // 2. Calculate Efficiency Bonus/Penalty
+  let timeBonus = 0;
+  let status = 'on-time';
+
+  if (actualMinutes < allocatedMinutes) {
+    // Finished early - Reward them!
+    const timeSaved = allocatedMinutes - actualMinutes;
+    timeBonus = timeSaved * CREDIT_SYSTEM.BONUS_PER_MINUTE;
+    status = 'early';
+  } else if (actualMinutes > allocatedMinutes) {
+    // Finished late
+    status = 'late';
+    if (CREDIT_SYSTEM.APPLY_LATE_PENALTY) {
+      const timeLate = actualMinutes - allocatedMinutes;
+      timeBonus = -(timeLate * CREDIT_SYSTEM.PENALTY_PER_MINUTE);
+    } else {
+      timeBonus = 0; // No penalty, just no bonus
+    }
+  }
+
+  // 3. Calculate Final Score (minimum 0)
+  const totalScore = Math.max(0, Math.ceil(baseReward + timeBonus));
+
+  return {
+    score: totalScore,
+    breakdown: {
+      base: Math.ceil(baseReward),
+      bonus: Math.ceil(timeBonus),
+      difficulty: difficulty,
+      multiplier: multiplier,
+      allocatedMinutes: allocatedMinutes,
+      actualMinutes: actualMinutes,
+      timeDifference: allocatedMinutes - actualMinutes,
+      status: status
+    }
+  };
+};
+
+/**
+ * Calculates duration in minutes between two timestamps
+ * @param {Date} startTime - Start timestamp
+ * @param {Date} endTime - End timestamp
+ * @returns {number} Duration in minutes
+ */
+const calculateDurationMinutes = (startTime, endTime) => {
+  const start = new Date(startTime);
+  const end = new Date(endTime);
+  const durationMs = end - start;
+  return Math.floor(durationMs / (1000 * 60)); // Convert to minutes
+};
+
+/**
+ * Calculates allocated time in minutes from start_time and end_time
+ * @param {string} startTime - Start time (HH:MM format)
+ * @param {string} endTime - End time (HH:MM format)
+ * @returns {number} Allocated duration in minutes
+ */
+const calculateAllocatedMinutes = (startTime, endTime) => {
+  if (!startTime || !endTime) {
+    return null; // No time window set
+  }
+
+  const [startHour, startMin] = startTime.split(':').map(Number);
+  const [endHour, endMin] = endTime.split(':').map(Number);
+
+  const startMinutes = startHour * 60 + startMin;
+  const endMinutes = endHour * 60 + endMin;
+
+  let duration = endMinutes - startMinutes;
+
+  // Handle overnight tasks
+  if (duration < 0) {
+    duration += 24 * 60;
+  }
+
+  return duration;
+};
+
+// ============================================================================
 // AUTHENTICATION ENDPOINTS
 // ============================================================================
 
@@ -553,13 +660,17 @@ app.post('/api/tasks/complete', authenticateToken, async (req, res) => {
 
     await client.query('BEGIN');
 
-    // Fetch task target location
+    // Fetch task details including priority, time window, and start time
     const taskQuery = `
       SELECT 
         task_id,
         ST_Y(target_geopoint::geometry) AS target_latitude,
         ST_X(target_geopoint::geometry) AS target_longitude,
-        status
+        status,
+        priority,
+        start_time,
+        end_time,
+        started_at
       FROM tasks
       WHERE task_id = $1 AND assigned_to = $2
     `;
@@ -579,6 +690,52 @@ app.post('/api/tasks/complete', authenticateToken, async (req, res) => {
     }
 
     // ========================================================================
+    // CREDIT SCORE CALCULATION
+    // ========================================================================
+    let creditScore = null;
+    let creditBreakdown = null;
+
+    if (task.started_at) {
+      // Calculate actual time taken
+      const actualMinutes = calculateDurationMinutes(task.started_at, new Date());
+
+      // Calculate allocated time (from time window or default based on priority)
+      let allocatedMinutes;
+      
+      if (task.start_time && task.end_time) {
+        // Use time window if set
+        allocatedMinutes = calculateAllocatedMinutes(task.start_time, task.end_time);
+      } else {
+        // Use default based on priority
+        const defaultDurations = {
+          'low': 30,      // 30 minutes for low priority
+          'medium': 60,   // 60 minutes for medium priority
+          'high': 120     // 120 minutes for high priority
+        };
+        allocatedMinutes = defaultDurations[task.priority] || 60;
+      }
+
+      // Calculate credit score
+      const creditResult = calculateCreditScore(
+        task.priority,
+        allocatedMinutes,
+        actualMinutes
+      );
+
+      creditScore = creditResult.score;
+      creditBreakdown = creditResult.breakdown;
+
+      console.log('Credit Score Calculated:', {
+        taskId: taskId,
+        priority: task.priority,
+        allocatedMinutes: allocatedMinutes,
+        actualMinutes: actualMinutes,
+        score: creditScore,
+        breakdown: creditBreakdown
+      });
+    }
+
+    // ========================================================================
     // CORE GEO-COMPLIANCE CHECK: Calculate distance using PostGIS ST_Distance
     // ========================================================================
     const distanceQuery = `
@@ -595,14 +752,14 @@ app.post('/api/tasks/complete', authenticateToken, async (req, res) => {
     const COMPLIANCE_THRESHOLD_METERS = 50;
     const isGeoCompliant = distanceToTarget <= COMPLIANCE_THRESHOLD_METERS;
 
-    // Insert task proof record
+    // Insert task proof record with credit score
     const proofQuery = `
       INSERT INTO task_proofs 
-      (task_id, user_id, proof_geopoint, distance_to_target_m, is_geo_compliant, photo_url, notes)
+      (task_id, user_id, proof_geopoint, distance_to_target_m, is_geo_compliant, photo_url, notes, credit_score, credit_breakdown)
       VALUES (
         $1, $2, 
         ${createGeoPoint(latitude, longitude)},
-        $3, $4, $5, $6
+        $3, $4, $5, $6, $7, $8
       )
       RETURNING proof_id, submitted_at
     `;
@@ -613,7 +770,9 @@ app.post('/api/tasks/complete', authenticateToken, async (req, res) => {
       distanceToTarget.toFixed(2),
       isGeoCompliant,
       photoUrl || null,
-      notes || null
+      notes || null,
+      creditScore,
+      creditBreakdown ? JSON.stringify(creditBreakdown) : null
     ]);
 
     // Update task status based on compliance
@@ -634,7 +793,7 @@ app.post('/api/tasks/complete', authenticateToken, async (req, res) => {
 
     await client.query('COMMIT');
 
-    // Return detailed response
+    // Return detailed response with credit score
     res.json({
       success: true,
       message: isGeoCompliant 
@@ -647,7 +806,14 @@ app.post('/api/tasks/complete', authenticateToken, async (req, res) => {
         distanceToTargetMeters: distanceToTarget.toFixed(2),
         thresholdMeters: COMPLIANCE_THRESHOLD_METERS
       },
-      taskStatus: newTaskStatus
+      taskStatus: newTaskStatus,
+      creditScore: creditScore ? {
+        score: creditScore,
+        breakdown: creditBreakdown,
+        message: creditBreakdown ? 
+          `You earned ${creditScore} points! (${creditBreakdown.status === 'early' ? 'Completed early!' : creditBreakdown.status === 'late' ? 'Completed late' : 'Completed on time'})` 
+          : null
+      } : null
     });
 
   } catch (error) {
@@ -1077,6 +1243,212 @@ app.get('/api/admin/tasks/locations', authenticateToken, async (req, res) => {
 });
 
 // ============================================================================
+// CREDIT SCORE / LEADERBOARD ENDPOINTS
+// ============================================================================
+
+/**
+ * GET /api/credit/leaderboard
+ * Get employee credit score leaderboard
+ */
+app.get('/api/credit/leaderboard', authenticateToken, async (req, res) => {
+  try {
+    // Verify admin/supervisor role
+    if (req.user.role !== 'admin' && req.user.role !== 'supervisor') {
+      return res.status(403).json({ error: 'Access denied: Supervisor role required' });
+    }
+
+    const query = `
+      SELECT 
+        u.user_id,
+        u.full_name,
+        u.email,
+        COALESCE(SUM(tp.credit_score), 0) AS total_credits,
+        COUNT(tp.proof_id) AS tasks_completed,
+        ROUND(AVG(tp.credit_score), 2) AS avg_credits_per_task,
+        MAX(tp.submitted_at) AS last_task_completed
+      FROM users u
+      LEFT JOIN task_proofs tp ON u.user_id = tp.user_id AND tp.credit_score IS NOT NULL
+      WHERE u.role = 'employee' AND u.is_active = TRUE
+      GROUP BY u.user_id, u.full_name, u.email
+      ORDER BY total_credits DESC
+      LIMIT 100
+    `;
+
+    const result = await pool.query(query);
+
+    res.json({
+      success: true,
+      leaderboard: result.rows.map((row, index) => ({
+        rank: index + 1,
+        userId: row.user_id,
+        fullName: row.full_name,
+        email: row.email,
+        totalCredits: parseInt(row.total_credits),
+        tasksCompleted: parseInt(row.tasks_completed),
+        avgCreditsPerTask: parseFloat(row.avg_credits_per_task) || 0,
+        lastTaskCompleted: row.last_task_completed
+      }))
+    });
+  } catch (error) {
+    console.error('Leaderboard error:', error);
+    res.status(500).json({ error: 'Failed to fetch leaderboard' });
+  }
+});
+
+/**
+ * GET /api/credit/my-score
+ * Get current employee's credit score
+ */
+app.get('/api/credit/my-score', authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user.userId;
+
+    const query = `
+      SELECT 
+        COALESCE(SUM(tp.credit_score), 0) AS total_credits,
+        COUNT(tp.proof_id) AS tasks_completed,
+        ROUND(AVG(tp.credit_score), 2) AS avg_credits_per_task,
+        MAX(tp.submitted_at) AS last_task_completed,
+        (
+          SELECT COUNT(*) + 1
+          FROM (
+            SELECT user_id, SUM(credit_score) AS total
+            FROM task_proofs
+            WHERE credit_score IS NOT NULL
+            GROUP BY user_id
+            HAVING SUM(credit_score) > (
+              SELECT COALESCE(SUM(credit_score), 0)
+              FROM task_proofs
+              WHERE user_id = $1
+            )
+          ) AS higher_scores
+        ) AS rank
+      FROM task_proofs tp
+      WHERE tp.user_id = $1 AND tp.credit_score IS NOT NULL
+    `;
+
+    const result = await pool.query(query, [userId]);
+    const scoreData = result.rows[0];
+
+    // Get recent task scores
+    const recentQuery = `
+      SELECT 
+        t.title,
+        t.priority,
+        tp.credit_score,
+        tp.credit_breakdown,
+        tp.submitted_at
+      FROM task_proofs tp
+      INNER JOIN tasks t ON tp.task_id = t.task_id
+      WHERE tp.user_id = $1 AND tp.credit_score IS NOT NULL
+      ORDER BY tp.submitted_at DESC
+      LIMIT 10
+    `;
+
+    const recentResult = await pool.query(recentQuery, [userId]);
+
+    res.json({
+      success: true,
+      score: {
+        totalCredits: parseInt(scoreData.total_credits),
+        tasksCompleted: parseInt(scoreData.tasks_completed),
+        avgCreditsPerTask: parseFloat(scoreData.avg_credits_per_task) || 0,
+        rank: parseInt(scoreData.rank),
+        lastTaskCompleted: scoreData.last_task_completed
+      },
+      recentTasks: recentResult.rows.map(row => ({
+        title: row.title,
+        priority: row.priority,
+        creditScore: row.credit_score,
+        breakdown: row.credit_breakdown,
+        completedAt: row.submitted_at
+      }))
+    });
+  } catch (error) {
+    console.error('My score error:', error);
+    res.status(500).json({ error: 'Failed to fetch credit score' });
+  }
+});
+
+/**
+ * GET /api/credit/employee/:userId
+ * Get specific employee's credit score (admin only)
+ */
+app.get('/api/credit/employee/:userId', authenticateToken, async (req, res) => {
+  try {
+    // Verify admin/supervisor role
+    if (req.user.role !== 'admin' && req.user.role !== 'supervisor') {
+      return res.status(403).json({ error: 'Access denied: Supervisor role required' });
+    }
+
+    const userId = req.params.userId;
+
+    const query = `
+      SELECT 
+        u.full_name,
+        u.email,
+        COALESCE(SUM(tp.credit_score), 0) AS total_credits,
+        COUNT(tp.proof_id) AS tasks_completed,
+        ROUND(AVG(tp.credit_score), 2) AS avg_credits_per_task,
+        MAX(tp.submitted_at) AS last_task_completed
+      FROM users u
+      LEFT JOIN task_proofs tp ON u.user_id = tp.user_id AND tp.credit_score IS NOT NULL
+      WHERE u.user_id = $1
+      GROUP BY u.user_id, u.full_name, u.email
+    `;
+
+    const result = await pool.query(query, [userId]);
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: 'Employee not found' });
+    }
+
+    const scoreData = result.rows[0];
+
+    // Get task history
+    const historyQuery = `
+      SELECT 
+        t.title,
+        t.priority,
+        tp.credit_score,
+        tp.credit_breakdown,
+        tp.submitted_at,
+        tp.is_geo_compliant
+      FROM task_proofs tp
+      INNER JOIN tasks t ON tp.task_id = t.task_id
+      WHERE tp.user_id = $1 AND tp.credit_score IS NOT NULL
+      ORDER BY tp.submitted_at DESC
+      LIMIT 50
+    `;
+
+    const historyResult = await pool.query(historyQuery, [userId]);
+
+    res.json({
+      success: true,
+      employee: {
+        fullName: scoreData.full_name,
+        email: scoreData.email,
+        totalCredits: parseInt(scoreData.total_credits),
+        tasksCompleted: parseInt(scoreData.tasks_completed),
+        avgCreditsPerTask: parseFloat(scoreData.avg_credits_per_task) || 0,
+        lastTaskCompleted: scoreData.last_task_completed
+      },
+      taskHistory: historyResult.rows.map(row => ({
+        title: row.title,
+        priority: row.priority,
+        creditScore: row.credit_score,
+        breakdown: row.credit_breakdown,
+        completedAt: row.submitted_at,
+        geoCompliant: row.is_geo_compliant
+      }))
+    });
+  } catch (error) {
+    console.error('Employee score error:', error);
+    res.status(500).json({ error: 'Failed to fetch employee credit score' });
+  }
+});
+
+// ============================================================================
 // HEALTH CHECK ENDPOINT
 // ============================================================================
 app.get('/health', (req, res) => {
@@ -1101,6 +1473,27 @@ app.get('/api/test', (req, res) => {
 });
 
 // ============================================================================
+// 404 HANDLER - Must be AFTER all route definitions
+// ============================================================================
+app.use((req, res, next) => {
+  console.log(`[${new Date().toISOString()}] 404 - Route not found: ${req.method} ${req.path}`);
+  res.status(404).json({
+    success: false,
+    error: 'Route not found',
+    path: req.path,
+    method: req.method,
+    availableRoutes: [
+      'GET /health',
+      'GET /api/test',
+      'POST /api/auth/login',
+      'GET /api/tasks/my-tasks',
+      'POST /api/tasks/start',
+      'POST /api/tasks/complete'
+    ]
+  });
+});
+
+// ============================================================================
 // ERROR HANDLING MIDDLEWARE
 // ============================================================================
 app.use((err, req, res, next) => {
@@ -1114,12 +1507,15 @@ app.use((err, req, res, next) => {
 // ============================================================================
 // START SERVER
 // ============================================================================
-app.listen(PORT, () => {
+app.listen(PORT, '0.0.0.0', () => {
   console.log(`
   ============================================================================
   🚀 ProTrack Mobile API Server Running
   ============================================================================
   Port: ${PORT}
+  Host: 0.0.0.0 (accessible from network)
+  Local: http://localhost:${PORT}
+  Network: http://192.168.1.170:${PORT}
   Environment: ${process.env.NODE_ENV || 'development'}
   Database: ${process.env.DB_NAME || 'protrack_mobile'}
   
